@@ -1,0 +1,74 @@
+name: Internet Archive single upload test
+
+on:
+  push:
+    branches:
+      - codex/ia-upload-test-20261202
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  upload-one-test-clip:
+    runs-on: ubuntu-26.04
+    environment: geektime-he
+    timeout-minutes: 5
+    container:
+      image: ghcr.io/copypastefail/articles-rss-to-podcast-runtime@sha256:e41dc03c1ef1b591be8109a988d562edcd686e9f104c5ad829b411b204d58311
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Generate a three-second test clip
+        run: ffmpeg -hide_banner -loglevel error -f lavfi -i sine=frequency=440:duration=3 -c:a libmp3lame upload-test.mp3
+      - name: Upload the clip once
+        env:
+          IA_ACCESS_KEY: ${{ secrets.IA_ACCESS_KEY }}
+          IA_SECRET_KEY: ${{ secrets.IA_SECRET_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os
+
+          import internetarchive
+          import requests
+
+          access = os.environ.get("IA_ACCESS_KEY")
+          secret = os.environ.get("IA_SECRET_KEY")
+          if not access or not secret:
+              raise SystemExit("Both Internet Archive environment secrets must be set.")
+
+          identifier = f"geektime-upload-test-{os.environ['GITHUB_RUN_ID']}"
+          session = internetarchive.get_session(
+              config={"s3": {"access": access, "secret": secret}}, config_file=""
+          )
+
+          try:
+              item = session.get_item(identifier, request_kwargs={"timeout": (10, 30)})
+              results = item.upload(
+                  {"upload-test.mp3": "upload-test.mp3"},
+                  metadata={
+                      "title": "Geektime pipeline upload connectivity test",
+                      "mediatype": "audio",
+                      "description": "A three-second test tone used to verify one upload for a podcast pipeline.",
+                  },
+                  retries=0,
+                  request_kwargs={"timeout": (15, 60)},
+              )
+          except requests.HTTPError as error:
+              response = error.response
+              if response is not None:
+                  message = f"{error}\n{response.text}".casefold()
+                  if "appears to be spam" in message:
+                      raise SystemExit(
+                          f"Internet Archive flagged the upload as spam (HTTP {response.status_code})."
+                      ) from None
+                  raise SystemExit(f"Internet Archive returned HTTP {response.status_code}.") from None
+              raise SystemExit("Internet Archive returned an HTTP error.") from None
+          except requests.RequestException as error:
+              raise SystemExit(f"Internet Archive request failed: {type(error).__name__}.") from None
+
+          if len(results) != 1 or not results[0].ok:
+              raise SystemExit("Internet Archive did not confirm the single upload.")
+          print(f"Upload accepted: https://archive.org/download/{identifier}/upload-test.mp3")
+          PY
