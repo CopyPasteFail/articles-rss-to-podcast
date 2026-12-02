@@ -121,6 +121,67 @@ def test_upload_timeout_configuration(
     assert upload_to_ia_module.ia_upload_request_kwargs()["timeout"] == (15.0, 120.0)
 
 
+@pytest.mark.parametrize("spam_message_location", ["response", "exception"])
+def test_spam_rejection_stops_upload_retries(
+    monkeypatch: Any, upload_to_ia_module: Any, spam_message_location: str
+) -> None:
+    response = requests.Response()
+    response.status_code = 503
+    spam_message = "Your upload of test-item appears to be spam."
+    rate_limit_message = "Please reduce your request rate."
+    response._content = (
+        f"{rate_limit_message} {spam_message}"
+        if spam_message_location == "response"
+        else rate_limit_message
+    ).encode()
+    error_message = spam_message if spam_message_location == "exception" else "HTTP 503"
+    attempts = []
+
+    def upload(*args: Any, **kwargs: Any) -> None:
+        attempts.append(1)
+        raise requests.exceptions.HTTPError(error_message, response=response)
+
+    def unexpected_wait(seconds: float) -> None:
+        pytest.fail(f"Unexpected retry wait of {seconds}s")
+
+    monkeypatch.setattr(upload_to_ia_module, "wait_with_progress", unexpected_wait)
+    with pytest.raises(
+        upload_to_ia_module.ArchiveUploadRejected, match="rejected.*spam"
+    ):
+        upload_to_ia_module.upload_with_retries(
+            types.SimpleNamespace(upload=upload),
+            {"episode.mp3": "local.mp3"},
+            metadata={},
+        )
+
+    assert len(attempts) == 1
+
+
+def test_temporary_rate_limit_still_retries(
+    monkeypatch: Any, upload_to_ia_module: Any
+) -> None:
+    response = requests.Response()
+    response.status_code = 503
+    response._content = b"Please reduce your request rate."
+    waits = []
+    success = types.SimpleNamespace(ok=True)
+
+    def upload(*args: Any, **kwargs: Any) -> list[Any]:
+        if not waits:
+            raise requests.exceptions.HTTPError("HTTP 503", response=response)
+        return [success]
+
+    monkeypatch.setattr(upload_to_ia_module, "wait_with_progress", waits.append)
+    monkeypatch.setattr(upload_to_ia_module.random, "uniform", lambda *_: 1.0)
+
+    responses = upload_to_ia_module.upload_with_retries(
+        types.SimpleNamespace(upload=upload), {"episode.mp3": "local.mp3"}, metadata={}
+    )
+
+    assert responses == [success]
+    assert waits == [300.0]
+
+
 def test_timeout_with_matching_remote_checksum_is_success(
     tmp_path: pathlib.Path, upload_to_ia_module: Any
 ) -> None:
