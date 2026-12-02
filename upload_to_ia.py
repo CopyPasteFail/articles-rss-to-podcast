@@ -20,6 +20,10 @@ SLUG = os.getenv("PODCAST_SLUG", "default").strip()
 IA_ID_PREFIX = os.getenv("IA_ID_PREFIX", SLUG).strip() or SLUG
 
 
+class ArchiveUploadRejected(Exception):
+    """Internet Archive flagged the upload as spam."""
+
+
 class UploadResponse(Protocol):
     """Subset of the IA response that matters for our success checks."""
 
@@ -211,6 +215,15 @@ def upload_with_retries(
                 request_kwargs=request_kwargs,
             )
         except requests.exceptions.RequestException as exc:
+            response = exc.response
+            if isinstance(exc, requests.exceptions.HTTPError):
+                response_text = response.text if response is not None else ""
+                if "appears to be spam" in f"{exc}\n{response_text}".casefold():
+                    raise ArchiveUploadRejected(
+                        "Internet Archive rejected the upload as spam. "
+                        "Check the configured Internet Archive account and credentials "
+                        "before rerunning."
+                    ) from None
             if (
                 isinstance(exc, requests.exceptions.Timeout)
                 and confirm_upload is not None
@@ -220,7 +233,6 @@ def upload_with_retries(
                 return [VerifiedUploadResponse()]
             if not should_retry(exc) or attempt == max_attempts:
                 raise
-            response: requests.Response | None = getattr(exc, "response", None)
             status = getattr(response, "status_code", "?")
             wait = retry_delay(attempt, response)
             print(
@@ -376,4 +388,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ArchiveUploadRejected as exc:
+        sys.exit(str(exc))
