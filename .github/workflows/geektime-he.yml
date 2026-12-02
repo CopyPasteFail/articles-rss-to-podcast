@@ -4,11 +4,6 @@ name: geektime-he
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - .github/workflows/geektime-he.yml
   schedule:
     - cron: '0 7,9,11,13,15,17,19,21,23 * * *'
       timezone: "Asia/Jerusalem"
@@ -60,7 +55,6 @@ jobs:
           export_environment_variables: true
 
       - name: Run selected pipeline
-        if: github.event_name != 'push'
         id: run_pipeline
         shell: bash
         env:
@@ -82,71 +76,6 @@ jobs:
           echo "log_file=$log_file" >> "$GITHUB_OUTPUT"
           echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           exit "$exit_code"
-
-      - name: Generate and upload one backlog episode
-        if: github.event_name == 'push'
-        timeout-minutes: 8
-        env:
-          IA_ID_PREFIX: ${{ vars.IA_ID_PREFIX }}
-          IA_ACCESS_KEY: ${{ secrets.IA_ACCESS_KEY }}
-          IA_SECRET_KEY: ${{ secrets.IA_SECRET_KEY }}
-          IA_UPLOAD_RETRIES: '1'
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          import requests
-          from dotenv import load_dotenv
-
-          load_dotenv("configs/geektime.env", override=True)
-          import one_episode
-          import pipeline
-
-          if not os.getenv("IA_ACCESS_KEY") or not os.getenv("IA_SECRET_KEY"):
-              raise SystemExit("Both Internet Archive environment secrets must be set.")
-
-          slug = "state-of-israeli-podcasts-2026"
-          article_url = f"https://www.geektime.co.il/{slug}/"
-          identifier = pipeline.ia_identifier_for_link(article_url)
-          if identifier != "tts-geektime-v2-1698b96b648ad877":
-              raise SystemExit(f"Unexpected Internet Archive identifier: {identifier}")
-
-          metadata = requests.get(f"https://archive.org/metadata/{identifier}", timeout=20)
-          metadata.raise_for_status()
-          if metadata.json().get("metadata"):
-              raise SystemExit(f"Internet Archive already has an item with identifier {identifier}.")
-
-          entries = pipeline._fetch_entries_from_wordpress_posts_api(
-              f"{pipeline.WORDPRESS_POSTS_API_URL}?slug={slug}", limit=1
-          )
-          if len(entries) != 1 or entries[0]["article_link"] != article_url:
-              raise SystemExit(f"The exact backlog article was not found: {article_url}")
-
-          entry_file = Path("out/backlog-entry.json")
-          entry_file.parent.mkdir(parents=True, exist_ok=True)
-          entry_file.write_text(json.dumps(entries[0], ensure_ascii=False), encoding="utf-8")
-          one_episode.main(["--entry-file", str(entry_file)])
-          [sidecar] = entry_file.parent.glob("*.mp3.rssmeta.json")
-          audio = json.loads(sidecar.read_text(encoding="utf-8"))["mp3_local_path"]
-
-          result = subprocess.run(
-              [sys.executable, "upload_to_ia.py", audio],
-              capture_output=True,
-              text=True,
-              check=False,
-              timeout=210,
-          )
-          audio_url = f"https://archive.org/download/{identifier}/episode.mp3"
-          if result.returncode or f"OK: {audio_url}" not in result.stdout.splitlines():
-              if "rejected the upload as spam" in result.stderr:
-                  raise SystemExit("Internet Archive flagged the backlog upload as spam.")
-              raise SystemExit(f"Internet Archive upload did not succeed (exit {result.returncode}).")
-          print(f"Upload accepted: {audio_url}")
-          PY
 
       - name: Summarize failure
         if: failure()
