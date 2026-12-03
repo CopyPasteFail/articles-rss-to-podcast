@@ -99,11 +99,14 @@ class FakeFeedGenerator:
 
         self.channel["language"] = language
 
-    def add_entry(self) -> FakeFeedEntry:
+    def add_entry(self, *, order: str = "prepend") -> FakeFeedEntry:
         """Create and return a mutable entry object."""
 
         entry = FakeFeedEntry()
-        self.entries.append(entry)
+        if order == "append":
+            self.entries.append(entry)
+        else:
+            self.entries.insert(0, entry)
         return entry
 
     def rss_file(self, filename: str, *, pretty: bool = False) -> None:

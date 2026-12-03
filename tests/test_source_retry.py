@@ -89,6 +89,8 @@ def test_long_retry_after_is_not_shortened_into_an_early_retry(
 
 def test_both_sources_blocked_fail_before_state_access(monkeypatch, capsys) -> None:
     calls: list[str] = []
+    monkeypatch.setenv("IA_ACCESS_KEY", "test-access-key")
+    monkeypatch.setenv("IA_SECRET_KEY", "test-secret-key")
 
     def get(url: str, **kwargs: object) -> requests.Response:
         calls.append(url)

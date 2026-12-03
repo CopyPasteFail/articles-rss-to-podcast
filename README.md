@@ -4,7 +4,7 @@ This repo turns an article RSS feed into a podcast feed:
 
 1. Read source RSS entries.
 2. Generate MP3 audio with Google Cloud Text-to-Speech.
-3. Upload episode audio to Internet Archive.
+3. Upload episode audio to the feed's configured host.
 4. Write podcast RSS XML into `public/feeds/<slug>.xml`.
 5. Deploy `public/` to Cloudflare Pages.
 
@@ -42,11 +42,10 @@ Each environment contains variables:
 - `IA_ID_PREFIX`
 - `PODCAST_MAX_RETRY_ATTEMPTS`
 
-Each environment contains secrets:
+Each environment contains `CLOUDFLARE_API_TOKEN` and the secrets for its audio host.
 
-- `CLOUDFLARE_API_TOKEN`
-- `IA_ACCESS_KEY`
-- `IA_SECRET_KEY`
+- Geektime uses `CLOUDINARY_URL` in the `geektime-he` environment.
+- Internet Archive feeds use `IA_ACCESS_KEY` and `IA_SECRET_KEY`.
 
 If failure email is enabled later, its SMTP or API credentials should also be environment secrets.
 
@@ -61,14 +60,13 @@ Generated workflow files are safe to commit because they reference only GitHub v
 - `${{ vars.CF_KV_NAMESPACE_ID }}`
 - `${{ vars.PODCAST_MAX_RETRY_ATTEMPTS }}`
 - `${{ secrets.CLOUDFLARE_API_TOKEN }}`
-- `${{ secrets.IA_ACCESS_KEY }}`
-- `${{ secrets.IA_SECRET_KEY }}`
+- `${{ secrets.CLOUDINARY_URL }}` for Cloudinary or the two Internet Archive secret references.
 
 ### Local architecture
 
 Local mode is still supported and unchanged in spirit:
 
-- root `.env` for local Cloudflare and Internet Archive values
+- root `.env` for local Cloudflare and audio-host credentials
 - local Google credentials file referenced by `GOOGLE_APPLICATION_CREDENTIALS`
 - per-feed env file under `configs/<feed>.env`
 - optional local-only pipeline config overlays under `pipelines/*.local.yaml`
@@ -103,6 +101,19 @@ The loader also supports optional local-only overlays:
 - `pipelines/shared.local.yaml`
 
 Those overlays are merged on top of the tracked file when present.
+
+### Episode audio storage
+
+Set `PODCAST_AUDIO_STORAGE=cloudinary` in a feed's `configs/<feed>.env` to
+upload new MP3s to Cloudinary. Set `CLOUDINARY_ASSET_FOLDER` to the folder
+assigned to the upload key, or omit it to use the podcast slug. Internet Archive
+is the default for feeds without a storage setting.
+
+On a clean runner, the pipeline loads the published feed before adding episodes.
+For a WordPress feed, manually run the workflow with `archive_recovery_date`
+set to a publication date in `YYYY-MM-DD` format to restore that day's publicly
+available Internet Archive MP3s. This run uses the feed's existing `IA_ID_PREFIX`
+and publishes the original enclosure URLs without TTS or storage credentials.
 
 ## Multiple Pipelines
 

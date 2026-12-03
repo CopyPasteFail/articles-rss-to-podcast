@@ -151,6 +151,19 @@ def test_generate_workflow_yaml_exports_cloudflare_account_id() -> None:
     assert "CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}" in workflow_yaml
 
 
+def test_geektime_workflow_only_passes_the_selected_upload_secret() -> None:
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    config = load_pipeline_config(repo_root, pipeline_id="geektime-he")
+    workflow_yaml = generate_workflow_yaml(config)
+
+    assert config.runtime_secret_names == ("CLOUDFLARE_API_TOKEN", "CLOUDINARY_URL")
+    assert "CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}" in workflow_yaml
+    assert "IA_ACCESS_KEY:" not in workflow_yaml
+    assert "IA_SECRET_KEY:" not in workflow_yaml
+    assert "IA_ID_PREFIX: ${{ vars.IA_ID_PREFIX }}" in workflow_yaml
+    assert (repo_root / config.github.workflow_file).read_text() == workflow_yaml
+
+
 def test_build_environment_variable_values_defaults_retry_attempts() -> None:
     """Environment helper should set a stable default retry limit when unset locally."""
 

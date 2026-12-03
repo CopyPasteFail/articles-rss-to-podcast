@@ -107,7 +107,7 @@ class FeedGeneratorProtocol(Protocol):
 
     def rss_file(self, filename: str, *, pretty: bool = False) -> None: ...
 
-    def add_entry(self) -> FeedEntryProtocol: ...
+    def add_entry(self, *, order: str = "prepend") -> FeedEntryProtocol: ...
 
 
 ITUNES_NS = "{http://www.itunes.com/dtds/podcast-1.0.dtd}"
@@ -226,6 +226,36 @@ def _existing_item_matches_episode(
     )
 
 
+def _episode_description(ep: EpisodePayload) -> str:
+    full_desc_html = ep.get("article_summary_html") or ""
+    subtitle = ep.get("article_subtitle") or ""
+    article_link = ep.get("article_link")
+    if full_desc_html:
+        if subtitle:
+            full_desc_html = (
+                f"<p><strong>{html.escape(subtitle)}</strong></p>" + full_desc_html
+            )
+        if article_link:
+            full_desc_html += (
+                f'<p>Original: <a href="{article_link}">{article_link}</a></p>'
+            )
+        return full_desc_html.strip()
+
+    full_desc = ep.get("article_summary") or ""
+    if subtitle:
+        full_desc = f"{subtitle}\n\n{full_desc}" if full_desc else subtitle
+    if article_link:
+        full_desc += f"\nOriginal: {article_link}"
+    return full_desc.strip() or ep["article_title"]
+
+
+def _publication_sort_key(item: ExistingFeedItem) -> float:
+    try:
+        return email.utils.parsedate_to_datetime(item["pub_date"]).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return float("-inf")
+
+
 def add_item(
     feed_path: str, channel_meta: ChannelMeta, ep: EpisodePayload, keep_last: int = 200
 ) -> None:
@@ -280,65 +310,37 @@ def add_item(
 
     channel_has_image = bool(channel_meta.get("image"))
 
-    unique_existing_items: list[ExistingFeedItem] = []
-    for existing_item in items:
-        if _existing_item_matches_episode(existing_item, ep):
-            continue
-        unique_existing_items.append(existing_item)
-
-    for existing_item in unique_existing_items[:keep_last]:
-        fe = fg.add_entry()
-        fe.title(existing_item["title"])
-        fe.description(existing_item["description"])
-        if existing_item["pub_date"]:
-            fe.pubDate(existing_item["pub_date"])
-        if existing_item["audio_url"]:
-            fe.enclosure(
-                existing_item["audio_url"],
-                str(existing_item["audio_length"] or 0),
-                "audio/mpeg",
-            )
-        if existing_item["guid"]:
-            fe.guid(existing_item["guid"], permalink=False)
-        if not channel_has_image and _valid_itunes_image(existing_item["image_url"]):
-            fe.podcast.itunes_image(existing_item["image_url"])
-
-    fe = fg.add_entry()
-    fe.title(ep["article_title"])
-    full_desc_html = ep.get("article_summary_html") or ""
-    subtitle = ep.get("article_subtitle") or ""
-    article_link = ep.get("article_link")
-    if full_desc_html:
-        if subtitle:
-            full_desc_html = (
-                f"<p><strong>{html.escape(subtitle)}</strong></p>" + full_desc_html
-            )
-        if article_link:
-            full_desc_html += (
-                f'<p>Original: <a href="{article_link}">{article_link}</a></p>'
-            )
-        fe.description(full_desc_html.strip())
-    else:
-        full_desc = ep.get("article_summary") or ""
-        if subtitle:
-            full_desc = f"{subtitle}\n\n{full_desc}" if full_desc else subtitle
-        if article_link:
-            full_desc += f"\nOriginal: {article_link}"
-        fe.description(full_desc.strip() or ep["article_title"])
-
     try:
         pub_dt = datetime.datetime.fromisoformat(ep["article_pub_utc"])
-    except Exception:  # noqa: BLE001
+    except ValueError:
         pub_dt = datetime.datetime.now(ZoneInfo("Asia/Jerusalem"))
-    fe.pubDate(rfc2822(pub_dt.astimezone(ZoneInfo("Asia/Jerusalem"))))
 
-    size = get_len(ep["audio_url"]) or 0
-    fe.enclosure(ep["audio_url"], str(size), "audio/mpeg")
-    fe.guid(_build_episode_guid(ep), permalink=False)
-    if not channel_has_image:
-        episode_img = ep.get("article_image_url") or ""
-        if _valid_itunes_image(episode_img):
-            fe.podcast.itunes_image(episode_img)
+    items = [item for item in items if not _existing_item_matches_episode(item, ep)]
+    items.append(
+        {
+            "title": ep["article_title"],
+            "description": _episode_description(ep),
+            "pub_date": rfc2822(pub_dt.astimezone(ZoneInfo("Asia/Jerusalem"))),
+            "audio_url": ep["audio_url"],
+            "audio_length": str(get_len(ep["audio_url"]) or 0),
+            "guid": _build_episode_guid(ep),
+            "image_url": ep.get("article_image_url") or "",
+        }
+    )
+    items.sort(key=_publication_sort_key, reverse=True)
+
+    for item in items[:keep_last]:
+        fe = fg.add_entry(order="append")
+        fe.title(item["title"])
+        fe.description(item["description"])
+        if item["pub_date"]:
+            fe.pubDate(item["pub_date"])
+        if item["audio_url"]:
+            fe.enclosure(item["audio_url"], item["audio_length"] or "0", "audio/mpeg")
+        if item["guid"]:
+            fe.guid(item["guid"], permalink=False)
+        if not channel_has_image and _valid_itunes_image(item["image_url"]):
+            fe.podcast.itunes_image(item["image_url"])
 
     pathlib.Path(feed_path).parent.mkdir(parents=True, exist_ok=True)
     fg.rss_file(feed_path, pretty=True)

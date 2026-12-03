@@ -40,8 +40,7 @@ def push_github_secrets(
         repo_root=repo_context.root,
     )
 
-    runtime_secret_names = ("CLOUDFLARE_API_TOKEN", "IA_ACCESS_KEY", "IA_SECRET_KEY")
-    for secret_name in runtime_secret_names:
+    for secret_name in pipeline_config.runtime_secret_names:
         secret_value = (env_values.get(secret_name) or "").strip()
         if not secret_value:
             raise RuntimeError(
@@ -74,10 +73,9 @@ def push_github_secrets(
                     github_secret_name,
                     "--env",
                     environment_name,
-                    "--body",
-                    secret_value,
                 ],
                 cwd=repo_context.root,
+                input_text=secret_value,
             )
             print(f"UPDATED: {github_secret_name} in {environment_name}")
         updated_secret_names.append(github_secret_name)

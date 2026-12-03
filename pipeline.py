@@ -19,10 +19,20 @@ import tempfile
 import time
 from collections.abc import Mapping
 from email.utils import parsedate_to_datetime
+from functools import partial
 from typing import Any, Protocol, TypedDict, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
+from defusedxml import ElementTree
+
+from audio_storage import (
+    AUDIO_STORAGE_ENV,
+    CLOUDINARY,
+    CloudinaryStorage,
+    parse_audio_storage,
+    require_upload_credentials,
+)
 
 try:
     stdout = sys.stdout
@@ -974,14 +984,25 @@ def ia_identifier_for_link(link: str) -> str:
     return f"tts-{IA_ID_PREFIX}-{link_hash(link)[:16]}"
 
 
-def ia_has_episode_http(identifier: str) -> bool:
-    """Quickly check whether IA already hosts audio for this entry."""
-    url = f"https://archive.org/download/{identifier}/episode.mp3"
+def ia_episode_url(identifier: str) -> str:
+    return f"https://archive.org/download/{identifier}/episode.mp3"
+
+
+def public_audio_exists(url: str) -> bool:
+    """Confirm a public MP3 is accessible without storage credentials."""
     try:
-        r = requests.head(url, allow_redirects=True, timeout=10)
-        return r.status_code == 200
-    except Exception:  # noqa: BLE001
+        with _get_source_response(
+            url, headers={}, http_get=partial(requests.head, allow_redirects=True)
+        ) as response:
+            return response.status_code == 200 and response.headers.get(
+                "Content-Type", ""
+            ).lower().startswith("audio/")
+    except requests.RequestException:
         return False
+
+
+def ia_has_episode_http(identifier: str) -> bool:
+    return public_audio_exists(ia_episode_url(identifier))
 
 
 # ---------- RSS fetch helpers ----------
@@ -1064,6 +1085,80 @@ def fetch_entries_from_rss(limit: int | None = None) -> list[EntryDict]:
     return entries
 
 
+def fetch_archive_recovery_entries(value: str) -> list[EntryDict]:
+    """Fetch one WordPress publication date without using the current RSS window."""
+    if not WORDPRESS_POSTS_API_URL:
+        raise SystemExit("Archive recovery requires WORDPRESS_POSTS_API_URL")
+    try:
+        publication_date = datetime.date.fromisoformat(value)
+    except ValueError:
+        raise SystemExit("Archive recovery date must be YYYY-MM-DD") from None
+    if value != publication_date.isoformat():
+        raise SystemExit("Archive recovery date must be YYYY-MM-DD")
+
+    url = urlsplit(WORDPRESS_POSTS_API_URL)
+    query = dict(parse_qsl(url.query, keep_blank_values=True))
+    query.update(
+        after=f"{publication_date}T00:00:00",
+        before=f"{publication_date}T23:59:59",
+        per_page="100",
+    )
+    return _fetch_entries_from_wordpress_posts_api(
+        urlunsplit(url._replace(query=urlencode(query))),
+        limit=None,
+    )
+
+
+def load_current_feed(path: pathlib.Path, feed_url: str) -> set[str] | None:
+    """Seed a clean runner with the published RSS before modifying or redeploying it."""
+    if path.is_file() and path.stat().st_size:
+        root = ElementTree.parse(path).getroot()
+        published_xml = None
+    elif feed_url:
+        # A run can follow another deployment before the CDN's cache expires.
+        publication = urlsplit(feed_url)
+        query = parse_qsl(publication.query, keep_blank_values=True)
+        query.append(("_podcast_refresh", str(time.time_ns())))
+        try:
+            response = _get_source_response(
+                urlunsplit(publication._replace(query=urlencode(query))),
+                headers={
+                    "Accept": "application/rss+xml, application/xml",
+                    "Cache-Control": "no-cache",
+                },
+            )
+            if response.status_code == 404:
+                return set()
+            response.raise_for_status()
+        except requests.RequestException:
+            raise SystemExit(
+                "Could not load the published podcast feed safely"
+            ) from None
+        published_xml = response.content
+        root = ElementTree.fromstring(published_xml)
+    else:
+        return None
+
+    if root.tag != "rss" or root.find("channel") is None:
+        raise SystemExit("The current podcast feed did not contain RSS XML")
+    if published_xml is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(published_xml)
+    return {
+        url
+        for enclosure in root.findall("./channel/item/enclosure")
+        if (url := enclosure.get("url"))
+    }
+
+
+def write_episode_from_existing_audio(entry: EntryDict, audio_url: str) -> None:
+    """Use the same RSS writer for hosted audio even when there is no local MP3."""
+    with tempfile.TemporaryDirectory(prefix="podcast-restore-") as directory:
+        sidecar_path = pathlib.Path(directory) / "entry.json"
+        sidecar_path.write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
+        sh(PY, str(ROOT / "write_rss.py"), audio_url, str(sidecar_path))
+
+
 def update_latest_state_snapshot(state: JSONDict) -> None:
     """Maintain legacy top-level keys for backward compatibility."""
     raw_items = state.get("items")
@@ -1098,10 +1193,33 @@ def main() -> None:
     if not RSS_URL:
         raise SystemExit("Missing RSS_URL")
 
+    archive_recovery_date = os.getenv("PODCAST_ARCHIVE_RECOVERY_DATE", "").strip()
+    cloudinary = None
+    if not archive_recovery_date:
+        try:
+            backend = parse_audio_storage(os.getenv(AUDIO_STORAGE_ENV))
+            require_upload_credentials(backend)
+            if backend == CLOUDINARY:
+                cloudinary = CloudinaryStorage.from_environment(SLUG)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        print(f"[storage] New uploads use {backend}")
+
     print("[source] Fetching and validating the source before accessing pipeline state")
-    entries: list[EntryDict] = fetch_entries_from_rss()
+    entries = (
+        fetch_archive_recovery_entries(archive_recovery_date)
+        if archive_recovery_date
+        else fetch_entries_from_rss()
+    )
     if not entries:
         raise SystemExit("RSS has no entries")
+
+    feed_xml = os.getenv("FEED_PATH", "").strip() or str(
+        PUBLIC / (os.getenv("PODCAST_FILE") or f"{SLUG}.xml")
+    )
+    current_enclosures = load_current_feed(
+        pathlib.Path(feed_xml), os.getenv("FEED_URL", "")
+    )
 
     ensure_kv_namespace_id()
     state_key = f"feed:{SLUG}"
@@ -1120,6 +1238,34 @@ def main() -> None:
     usage = cast(JSONDict, raw_usage_obj)
 
     state.setdefault("pending_deploy", False)
+    raw_pending_ids = state.get("pending_episode_ids")
+    pending_ids = (
+        [identifier for identifier in raw_pending_ids if isinstance(identifier, str)]
+        if isinstance(raw_pending_ids, list)
+        else []
+    )
+    feed_updated = False
+    if pending_ids:
+        if current_enclosures is None:
+            current_enclosures = set()
+        for identifier in pending_ids:
+            saved_entry = items.get(identifier, {})
+            audio_url = saved_entry.get("uploaded_url")
+            if not audio_url or audio_url in current_enclosures:
+                continue
+            write_episode_from_existing_audio(saved_entry, audio_url)
+            current_enclosures.add(audio_url)
+            feed_updated = True
+
+    def persist_feed_update(identifier: str, audio_url: str) -> None:
+        if current_enclosures is not None:
+            current_enclosures.add(audio_url)
+        state["pending_deploy"] = True
+        if identifier not in pending_ids:
+            pending_ids.append(identifier)
+        state["pending_episode_ids"] = pending_ids
+        update_latest_state_snapshot(state)
+        kv_put_or_die(state_key, state)
 
     total_entries = len(entries)
     force_full_rescan = os.getenv("PODCAST_FULL_RESCAN", "").strip().lower() in {
@@ -1130,7 +1276,9 @@ def main() -> None:
     }
     last_processed_pub = state.get("last_pub_utc") or ""
 
-    if force_full_rescan:
+    if archive_recovery_date:
+        print(f"[storage] Restoring Internet Archive audio for {archive_recovery_date}")
+    elif force_full_rescan:
         print("[info] PODCAST_FULL_RESCAN set; scanning entire feed")
     else:
         candidates: list[EntryDict] = []
@@ -1149,11 +1297,15 @@ def main() -> None:
                 and entry_state.get("last_pub_utc") == entry_pub
                 and entry_state.get("uploaded_url")
             )
-            if already_recorded:
+            if already_recorded and (
+                current_enclosures is None
+                or entry_state["uploaded_url"] in current_enclosures
+            ):
                 continue
 
             if (
-                not entry_state
+                already_recorded
+                or not entry_state
                 or not entry_state.get("rss_added")
                 or (last_processed_pub and entry_pub and entry_pub > last_processed_pub)
             ):
@@ -1168,13 +1320,7 @@ def main() -> None:
             entries = cast(list[EntryDict], [])
             print("[info] No new RSS entries detected; skipping re-scan")
 
-    feed_xml = os.getenv(
-        "FEED_PATH",
-        str(PUBLIC / (os.getenv("PODCAST_FILE", f"feeds/{SLUG}.xml"))),
-    )
-
     generation_environment_ready = False
-    feed_updated = False
     processed = False
     run_characters = 0
     retry_failed_entries = _is_retry_failed_enabled()
@@ -1183,6 +1329,7 @@ def main() -> None:
     max_retry_attempts = _get_max_retry_attempts()
     attempted_entries = 0
     exhausted_entries = 0
+    missing_archive_audio = 0
 
     def estimate_characters(meta_like: Mapping[str, Any]) -> int:
         """Approximate characters for billing before we run expensive TTS work."""
@@ -1228,17 +1375,28 @@ def main() -> None:
         entry_state["article_subtitle"] = entry.get("article_subtitle", "")
         entry_state["article_image_url"] = entry.get("article_image_url", "")
 
-        ia_present = ia_has_episode_http(identifier)
+        archive_url = ia_episode_url(identifier)
         last_pub = entry_state.get("last_pub_utc")
-        already_in_feed = bool(entry_state.get("rss_added"))
+        same_publication = last_pub == entry["article_pub_utc"]
+        saved_url = entry_state.get("uploaded_url") if same_publication else None
+        already_in_feed = entry_state.get("rss_added") and (
+            current_enclosures is None or saved_url in current_enclosures
+        )
 
         print("\n[entry]")
         print(f"  title: {entry['article_title']}")
         print(f"  link:  {link}")
         print(f"  id:    {identifier}")
         print(f"  pub:   {entry['article_pub_utc']}")
-        print(f"  IA has audio: {ia_present}")
-        print(f"  feed already updated: {already_in_feed}")
+        print(f"  feed already updated: {bool(already_in_feed)}")
+
+        if (
+            current_enclosures is not None
+            and archive_url in current_enclosures
+            and (archive_recovery_date or not last_pub or same_publication)
+        ):
+            print("  → Skipping (Internet Archive audio already in the feed)")
+            continue
 
         failure_attempt_count, stored_max_attempts, retry_exhausted = (
             _get_failure_attempt_summary(entry_state)
@@ -1249,7 +1407,7 @@ def main() -> None:
                 f"{failure_attempt_count}/{stored_max_attempts}"
             )
 
-        if _should_skip_failed_entry(
+        if not archive_recovery_date and _should_skip_failed_entry(
             entry_state, entry["article_pub_utc"], retry_failed_entries
         ):
             last_failed_at = entry_state.get(FAILED_ENTRY_AT_UTC_KEY, "")
@@ -1261,7 +1419,7 @@ def main() -> None:
             )
             print(f"  → Set {RETRY_FAILED_ENV_NAME}=1 to retry this entry")
             continue
-        if retry_failed_entries and retry_exhausted:
+        if not archive_recovery_date and retry_failed_entries and retry_exhausted:
             if (
                 retry_failed_limit is not None
                 and retried_exhausted_entries >= retry_failed_limit
@@ -1273,33 +1431,41 @@ def main() -> None:
                 continue
             retried_exhausted_entries += 1
 
-        if ia_present and last_pub == entry["article_pub_utc"] and already_in_feed:
+        public_id = (
+            cloudinary.public_id(link, entry["article_pub_utc"]) if cloudinary else ""
+        )
+        existing_audio_url = None
+        if archive_recovery_date:
+            if same_publication and already_in_feed:
+                continue
+            if not ia_has_episode_http(identifier):
+                print("  → Internet Archive audio is unavailable")
+                missing_archive_audio += 1
+                continue
+            existing_audio_url = archive_url
+        elif same_publication:
+            if not saved_url or saved_url == archive_url:
+                if ia_has_episode_http(identifier):
+                    existing_audio_url = archive_url
+            elif public_audio_exists(saved_url):
+                existing_audio_url = saved_url
+
+        if not existing_audio_url and cloudinary:
+            candidate_url = cloudinary.delivery_url(public_id)
+            if public_audio_exists(candidate_url):
+                existing_audio_url = candidate_url
+
+        if existing_audio_url and same_publication and already_in_feed:
             print("  → Skipping (already processed)")
             continue
 
-        ia_url = f"https://archive.org/download/{identifier}/episode.mp3"
-
-        # Case: audio exists but feed is missing the episode
-        if ia_present and last_pub == entry["article_pub_utc"] and not already_in_feed:
+        if existing_audio_url:
             print("  → Restoring feed entry from existing audio")
-            sidecar_path = OUT / f"sidecar-{link_hash(link)}.json"
-            OUT.mkdir(parents=True, exist_ok=True)
-            payload = entry | {
-                "mp3_local_path": "",
-                "mp3_filename": "episode.mp3",
-                "generated_il_iso": "",
-                "tts_characters": entry_state.get(
-                    "tts_characters", estimate_characters(entry)
-                ),
-                "tts_generated": False,
-            }
-            with sidecar_path.open("w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-            sh(PY, str(ROOT / "write_rss.py"), ia_url, str(sidecar_path))
+            write_episode_from_existing_audio(entry, existing_audio_url)
 
             entry_state.update(
                 {
-                    "uploaded_url": ia_url,
+                    "uploaded_url": existing_audio_url,
                     "rss_added": True,
                     "last_pub_utc": entry["article_pub_utc"],
                     "article_pub_utc": entry["article_pub_utc"],
@@ -1310,14 +1476,12 @@ def main() -> None:
                 }
             )
             _clear_entry_failure(entry_state)
-            state["pending_deploy"] = True
-            update_latest_state_snapshot(state)
-            kv_put_or_die(state_key, state)
+            persist_feed_update(identifier, existing_audio_url)
 
             feed_updated = True
             processed = True
             print(f"  Feed updated -> {pathlib.Path(feed_xml).resolve()}")
-            print(f"  Audio: {ia_url}")
+            print(f"  Audio: {existing_audio_url}")
             continue
 
         # Otherwise we need to synthesize + upload
@@ -1418,16 +1582,24 @@ def main() -> None:
             "article_image_url", entry.get("article_image_url", "")
         )
 
-        print("  → Uploading to Internet Archive")
-        out2 = sh(PY, str(ROOT / "upload_to_ia.py"), meta["mp3_local_path"])
-        ia_url = None
-        for line in out2.splitlines():
-            if line.startswith("OK:"):
-                ia_url = line.split(" ", 1)[1].strip()
-        if not ia_url:
-            raise SystemExit("Upload failed or no IA URL captured")
-
         mp3_path = pathlib.Path(meta["mp3_local_path"])
+        if cloudinary:
+            print("  → Uploading to Cloudinary")
+            audio_url = cloudinary.upload(mp3_path, public_id)
+        else:
+            print("  → Uploading to Internet Archive")
+            output = sh(PY, str(ROOT / "upload_to_ia.py"), mp3_path)
+            audio_url = next(
+                (
+                    line.removeprefix("OK: ").strip()
+                    for line in reversed(output.splitlines())
+                    if line.startswith("OK: ")
+                ),
+                "",
+            )
+            if not audio_url:
+                raise SystemExit("Upload failed or no Internet Archive URL captured")
+
         if mp3_path.exists():
             try:
                 mp3_path.unlink()
@@ -1436,11 +1608,11 @@ def main() -> None:
                 print(f"  → Warning: could not delete MP3: {e}")
 
         print("  → Updating RSS feed")
-        sh(PY, str(ROOT / "write_rss.py"), ia_url, sidecar_path)
+        sh(PY, str(ROOT / "write_rss.py"), audio_url, sidecar_path)
 
         entry_state.update(
             {
-                "uploaded_url": ia_url,
+                "uploaded_url": audio_url,
                 "rss_added": True,
                 "last_pub_utc": entry["article_pub_utc"],
                 "article_pub_utc": entry["article_pub_utc"],
@@ -1464,14 +1636,12 @@ def main() -> None:
                 usage.get("cumulative_characters", 0) + char_count
             )
             run_characters += char_count
-        state["pending_deploy"] = True
-        update_latest_state_snapshot(state)
-        kv_put_or_die(state_key, state)
+        persist_feed_update(identifier, audio_url)
 
         feed_updated = True
         processed = True
         print(f"  Feed updated -> {pathlib.Path(feed_xml).resolve()}")
-        print(f"  Audio: {ia_url}")
+        print(f"  Audio: {audio_url}")
 
     if attempted_entries == 0 and not processed:
         print("No pending entries - everything up to date")
@@ -1536,6 +1706,7 @@ def main() -> None:
         ran, success = deploy_pages()
         if ran and success:
             state["pending_deploy"] = False
+            state.pop("pending_episode_ids", None)
             kv_put_or_die(state_key, state)
         else:
             state["pending_deploy"] = True
@@ -1547,6 +1718,12 @@ def main() -> None:
     else:
         print("Feed unchanged; skipping deploy")
 
+    if archive_recovery_date and state["pending_deploy"]:
+        raise SystemExit("Archive recovery feed deployment is still pending")
+    if missing_archive_audio:
+        raise SystemExit(
+            f"Could not recover Internet Archive audio for {missing_archive_audio} posts"
+        )
     if exhausted_entries > 0:
         raise SystemExit(
             "Retry limit reached for "

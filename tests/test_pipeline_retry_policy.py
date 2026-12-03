@@ -18,6 +18,12 @@ sys.modules.setdefault("content_utils", content_utils_stub)
 pipeline = __import__("pipeline")
 
 
+@pytest.fixture(autouse=True)
+def internet_archive_credentials(monkeypatch) -> None:
+    monkeypatch.setenv("IA_ACCESS_KEY", "test-access-key")
+    monkeypatch.setenv("IA_SECRET_KEY", "test-secret-key")
+
+
 def test_should_skip_failed_entry_only_when_retry_is_exhausted() -> None:
     """Scheduled runs should only skip entries after retry exhaustion.
 
@@ -544,3 +550,158 @@ def test_existing_audio_repairs_feed_without_synthesis(tmp_path, monkeypatch) ->
     assert len(commands) == 1
     assert state["items"]["existing"]["rss_added"] is True
     assert state["pending_deploy"] is False
+
+
+def test_archive_recovery_preserves_published_feed_without_storage_secrets(
+    tmp_path, monkeypatch
+) -> None:
+    date = "2026-11-26"
+    publication = f"{date}T12:00:00+00:00"
+    entry = {
+        "article_link": "https://example.com/article",
+        "article_title": "Recovered audio",
+        "article_summary": "Body",
+        "article_pub_utc": publication,
+    }
+    state = {"items": {}}
+    existing = "https://archive.org/download/existing/episode.mp3"
+    original = "https://archive.org/download/recovered/episode.mp3"
+    enclosures = {existing}
+    writes = []
+    monkeypatch.setenv("PODCAST_ARCHIVE_RECOVERY_DATE", date)
+    monkeypatch.delenv("IA_ACCESS_KEY")
+    monkeypatch.delenv("IA_SECRET_KEY")
+    monkeypatch.delenv("CLOUDINARY_URL", raising=False)
+    monkeypatch.setattr(pipeline, "RSS_URL", "https://example.com/feed")
+    monkeypatch.setattr(pipeline, "fetch_archive_recovery_entries", lambda _: [entry])
+    monkeypatch.setattr(pipeline, "load_current_feed", lambda *_: enclosures)
+    monkeypatch.setattr(pipeline, "ensure_kv_namespace_id", lambda: None)
+    monkeypatch.setattr(pipeline, "kv_get", lambda key: state)
+    monkeypatch.setattr(pipeline, "kv_put_or_die", lambda key, value: None)
+    monkeypatch.setattr(pipeline, "ia_identifier_for_link", lambda link: "recovered")
+    monkeypatch.setattr(pipeline, "ia_has_episode_http", lambda identifier: True)
+    monkeypatch.setattr(pipeline, "deploy_pages", lambda: (True, True))
+
+    def run(*args, **kwargs) -> str:
+        assert str(args[1]).endswith("write_rss.py")
+        writes.append(args[2])
+        return ""
+
+    monkeypatch.setattr(pipeline, "sh", run)
+    pipeline.main()
+    pipeline.main()
+    assert writes == [original]
+    assert enclosures == {existing, original}
+    assert state["items"]["recovered"]["uploaded_url"] == original
+
+
+def test_cloudinary_requires_its_own_secret_before_fetch(monkeypatch) -> None:
+    monkeypatch.setenv("PODCAST_AUDIO_STORAGE", "cloudinary")
+    monkeypatch.delenv("CLOUDINARY_URL", raising=False)
+    monkeypatch.setattr(pipeline, "RSS_URL", "https://example.com/feed")
+
+    def unexpected_fetch() -> None:
+        pytest.fail("Source fetch started before storage validation")
+
+    monkeypatch.setattr(pipeline, "fetch_entries_from_rss", unexpected_fetch)
+    with pytest.raises(
+        SystemExit, match="Missing credentials for cloudinary: CLOUDINARY_URL"
+    ):
+        pipeline.main()
+
+
+def test_cloudinary_reuses_uploaded_episode_after_an_interrupted_run(
+    monkeypatch,
+) -> None:
+    link = "https://example.com/article"
+    publication = "2026-11-27T12:00:00+00:00"
+    entry = {
+        "article_link": link,
+        "article_title": "Uploaded before RSS update",
+        "article_summary": "Body",
+        "article_pub_utc": publication,
+    }
+    state = {"items": {}}
+    monkeypatch.setenv("PODCAST_AUDIO_STORAGE", "cloudinary")
+    monkeypatch.setenv("CLOUDINARY_URL", "cloudinary://123:example@demo")
+    monkeypatch.setattr(pipeline, "RSS_URL", "https://example.com/feed")
+    monkeypatch.setattr(pipeline, "fetch_entries_from_rss", lambda: [entry])
+    monkeypatch.setattr(pipeline, "load_current_feed", lambda *_: set())
+    monkeypatch.setattr(pipeline, "ensure_kv_namespace_id", lambda: None)
+    monkeypatch.setattr(pipeline, "kv_get", lambda key: state)
+    monkeypatch.setattr(pipeline, "kv_put_or_die", lambda key, value: None)
+    monkeypatch.setattr(pipeline, "public_audio_exists", lambda url: True)
+    monkeypatch.setattr(pipeline, "deploy_pages", lambda: (True, True))
+
+    def run(*args, **kwargs) -> str:
+        assert str(args[1]).endswith("write_rss.py")
+        assert args[2].startswith("https://res.cloudinary.com/demo/video/upload/")
+        return ""
+
+    monkeypatch.setattr(pipeline, "sh", run)
+    pipeline.main()
+    uploaded_url = state["items"][pipeline.ia_identifier_for_link(link)]["uploaded_url"]
+    assert uploaded_url.startswith("https://res.cloudinary.com/demo/video/upload/")
+    assert state["pending_deploy"] is False
+
+
+def test_new_cloudinary_episode_uses_the_shared_rss_writer(
+    tmp_path, monkeypatch
+) -> None:
+    link = "https://example.com/new-article"
+    publication = "2026-11-27T12:00:00+00:00"
+    entry = {
+        "article_link": link,
+        "article_title": "New episode",
+        "article_summary": "Body",
+        "article_pub_utc": publication,
+    }
+    mp3 = tmp_path / "episode.mp3"
+    mp3.write_bytes(b"test audio")
+    sidecar = tmp_path / "episode.mp3.rssmeta.json"
+    sidecar.write_text(
+        json.dumps(entry | {"mp3_local_path": str(mp3), "tts_generated": False}),
+        encoding="utf-8",
+    )
+    state = {"items": {}}
+    uploads = []
+    rss_writes = []
+    monkeypatch.setenv("PODCAST_AUDIO_STORAGE", "cloudinary")
+    monkeypatch.setenv("CLOUDINARY_URL", "cloudinary://123:example@demo")
+    monkeypatch.delenv("IA_ACCESS_KEY")
+    monkeypatch.delenv("IA_SECRET_KEY")
+    monkeypatch.setattr(pipeline, "RSS_URL", "https://example.com/feed")
+    monkeypatch.setattr(pipeline, "fetch_entries_from_rss", lambda: [entry])
+    monkeypatch.setattr(pipeline, "load_current_feed", lambda *_: set())
+    monkeypatch.setattr(pipeline, "ensure_kv_namespace_id", lambda: None)
+    monkeypatch.setattr(pipeline, "kv_get", lambda key: state)
+    monkeypatch.setattr(pipeline, "kv_put_or_die", lambda key, value: None)
+    monkeypatch.setattr(pipeline, "public_audio_exists", lambda url: False)
+    monkeypatch.setattr(
+        pipeline, "_ensure_audio_generation_environment_ready", lambda: None
+    )
+    monkeypatch.setattr(pipeline, "deploy_pages", lambda: (True, True))
+
+    def upload(storage, path, public_id):
+        assert path == mp3
+        url = storage.delivery_url(public_id)
+        uploads.append(url)
+        return url
+
+    def run(*args, **kwargs) -> str:
+        script = pathlib.Path(args[1]).name
+        if script == "one_episode.py":
+            return f"Sidecar: {sidecar}"
+        assert script == "write_rss.py"
+        rss_writes.append(args[2])
+        return ""
+
+    monkeypatch.setattr(pipeline.CloudinaryStorage, "upload", upload)
+    monkeypatch.setattr(pipeline, "sh", run)
+    pipeline.main()
+    assert len(uploads) == 1
+    assert rss_writes == uploads
+    assert (
+        state["items"][pipeline.ia_identifier_for_link(link)]["uploaded_url"]
+        == uploads[0]
+    )
