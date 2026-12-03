@@ -58,6 +58,7 @@ def run_command(
     *,
     cwd: pathlib.Path | None = None,
     check: bool = True,
+    input_text: str | None = None,
 ) -> str:
     """Run a command and return stdout while preserving stderr for diagnostics.
 
@@ -87,6 +88,7 @@ def run_command(
     completed = subprocess.run(
         normalized_command,
         cwd=str(cwd) if cwd else None,
+        input=input_text,
         capture_output=True,
         text=True,
         check=False,

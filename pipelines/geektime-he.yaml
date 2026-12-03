@@ -12,4 +12,4 @@ github:
   workflow_file: .github/workflows/geektime-he.yml
   branch_ref: refs/heads/main
   environment: geektime-he
-  runtime_image: ghcr.io/copypastefail/articles-rss-to-podcast-runtime@sha256:e41dc03c1ef1b591be8109a988d562edcd686e9f104c5ad829b411b204d58311
+  runtime_image: ghcr.io/copypastefail/articles-rss-to-podcast-runtime@sha256:6059edfacdaa8fff732f87d1c41f5c44d2212945c54cc9cf0e4722ba6da0454f

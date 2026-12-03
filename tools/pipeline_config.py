@@ -9,7 +9,14 @@ from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
 import yaml
+from dotenv import dotenv_values
 
+from audio_storage import (
+    AUDIO_STORAGE_ENV,
+    INTERNET_ARCHIVE,
+    UPLOAD_SECRET_NAMES,
+    parse_audio_storage,
+)
 from tools.command_utils import ensure_repo_relative_path
 
 CONFIG_SEARCH_SUFFIXES = (".yaml", ".yml", ".json")
@@ -37,11 +44,6 @@ PIPELINE_ENVIRONMENT_VARIABLE_NAMES = (
     "CF_KV_NAMESPACE_ID",
     "IA_ID_PREFIX",
     "PODCAST_MAX_RETRY_ATTEMPTS",
-)
-PIPELINE_ENVIRONMENT_SECRET_NAMES = (
-    "CLOUDFLARE_API_TOKEN",
-    "IA_ACCESS_KEY",
-    "IA_SECRET_KEY",
 )
 FAILURE_EMAIL_SECRET_NAME_DEFAULTS = {
     "smtp_host": "SMTP_HOST",
@@ -170,6 +172,12 @@ class PipelineConfig:
     failure_email: FailureEmailConfig | None
     config_path: pathlib.Path
     repo_root: pathlib.Path
+    audio_storage: str = INTERNET_ARCHIVE
+
+    @property
+    def runtime_secret_names(self) -> tuple[str, ...]:
+        """Return the runtime secrets for the selected audio host."""
+        return ("CLOUDFLARE_API_TOKEN", *UPLOAD_SECRET_NAMES[self.audio_storage])
 
     @property
     def required_local_env_names(self) -> tuple[str, ...]:
@@ -181,8 +189,7 @@ class PipelineConfig:
             "CLOUDFLARE_API_TOKEN",
             "CF_PAGES_PROJECT",
             "CF_KV_NAMESPACE_ID",
-            "IA_ACCESS_KEY",
-            "IA_SECRET_KEY",
+            *UPLOAD_SECRET_NAMES[self.audio_storage],
         )
 
     @property
@@ -201,7 +208,7 @@ class PipelineConfig:
     def required_environment_secret_names(self) -> tuple[str, ...]:
         """Return the environment-level secret names used by GitHub Actions."""
 
-        secret_names = list(PIPELINE_ENVIRONMENT_SECRET_NAMES)
+        secret_names = list(self.runtime_secret_names)
         if self.failure_email is not None:
             secret_names.extend(self.failure_email.required_secret_names)
         return tuple(secret_names)
@@ -521,7 +528,13 @@ def _validate_pipeline_config(
 
     feed_slug = _read_required_string(raw_config, "feed_slug")
     feed_env_file = _read_required_string(raw_config, "feed_env_file")
-    ensure_repo_relative_path(repo_root, feed_env_file)
+    feed_env_path = ensure_repo_relative_path(repo_root, feed_env_file)
+    try:
+        audio_storage = parse_audio_storage(
+            dotenv_values(feed_env_path, interpolate=False).get(AUDIO_STORAGE_ENV)
+        )
+    except ValueError as exc:
+        raise PipelineConfigError(f"{feed_env_file}: {exc}") from exc
 
     schedule = _validate_schedule_config(_read_required_mapping(raw_config, "schedule"))
     github = _validate_github_config(
@@ -545,6 +558,7 @@ def _validate_pipeline_config(
         failure_email=failure_email,
         config_path=config_path,
         repo_root=repo_root,
+        audio_storage=audio_storage,
     )
 
 

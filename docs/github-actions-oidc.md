@@ -28,11 +28,10 @@ Each environment contains variables:
 - `PODCAST_MAX_RETRY_ATTEMPTS`
 - `BILLING_EXPORT_TABLE` when TTS billing usage reporting is enabled
 
-Each environment contains secrets:
+Each environment contains `CLOUDFLARE_API_TOKEN` and its selected audio host's secrets.
 
-- `CLOUDFLARE_API_TOKEN`
-- `IA_ACCESS_KEY`
-- `IA_SECRET_KEY`
+- `geektime-he` uses `CLOUDINARY_URL` with the credential for its Cloudinary asset folder.
+- Internet Archive pipelines use `IA_ACCESS_KEY` and `IA_SECRET_KEY`.
 
 Optional failure email credentials should also be stored as environment secrets.
 
@@ -51,11 +50,10 @@ env:
   CF_KV_NAMESPACE_ID: ${{ vars.CF_KV_NAMESPACE_ID }}
   PODCAST_MAX_RETRY_ATTEMPTS: ${{ vars.PODCAST_MAX_RETRY_ATTEMPTS }}
   CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-  IA_ACCESS_KEY: ${{ secrets.IA_ACCESS_KEY }}
-  IA_SECRET_KEY: ${{ secrets.IA_SECRET_KEY }}
+  CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
 ```
 
-No real project ids, provider resource names, service account emails, Cloudflare identifiers, or Internet Archive credentials need to be committed.
+Keep account identifiers and credentials in GitHub variables and environment secrets.
 
 ## Local setup model
 

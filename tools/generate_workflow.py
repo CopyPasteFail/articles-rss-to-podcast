@@ -104,7 +104,7 @@ def generate_workflow_yaml(pipeline_config: PipelineConfig) -> str:
         ]
     )
 
-    runtime_env_lines = "\n".join(  # noqa: FLY002
+    runtime_env_lines = "\n".join(
         [
             "          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}",
             "          CF_PAGES_PROJECT: ${{ vars.CF_PAGES_PROJECT }}",
@@ -112,9 +112,11 @@ def generate_workflow_yaml(pipeline_config: PipelineConfig) -> str:
             "          IA_ID_PREFIX: ${{ vars.IA_ID_PREFIX }}",
             "          PODCAST_MAX_RETRY_ATTEMPTS: ${{ vars.PODCAST_MAX_RETRY_ATTEMPTS }}",
             "          BILLING_EXPORT_TABLE: ${{ vars.BILLING_EXPORT_TABLE }}",
-            "          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}",
-            "          IA_ACCESS_KEY: ${{ secrets.IA_ACCESS_KEY }}",
-            "          IA_SECRET_KEY: ${{ secrets.IA_SECRET_KEY }}",
+            "          PODCAST_ARCHIVE_RECOVERY_DATE: ${{ inputs.archive_recovery_date }}",
+            *[
+                f"          {name}: ${{{{ secrets.{name} }}}}"
+                for name in pipeline_config.runtime_secret_names
+            ],
         ]
     )
 
@@ -145,6 +147,11 @@ name: {pipeline_config.pipeline_id}
 
 on:
   workflow_dispatch:
+    inputs:
+      archive_recovery_date:
+        description: 'Optional: restore Internet Archive audio for this WordPress publication date (YYYY-MM-DD)'
+        type: string
+        required: false
 {schedule_lines}
 
 permissions:
